@@ -4,6 +4,8 @@ This is a fork of QEMU that adds **PCI passthrough on Apple Silicon Macs**
 via a DriverKit system extension, packaged as a single macOS app
 that bundles QEMU and the dext together.
 
+If you are interested in a technical deep dive and benchmarks on this project, check out [this blog post on the subject](https://scottjg.com/posts/2026-05-05-egpu-mac-gaming/).
+
 The upstream QEMU README is preserved at [`README.upstream.rst`](README.upstream.rst).
 
 This document covers building the macOS host app from source. Since, we have
