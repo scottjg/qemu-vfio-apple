@@ -2346,6 +2346,213 @@ static void hvf_sync_vtimer(CPUState *cpu)
     }
 }
 
+/*
+ * Local addition (makemake, 2026-12-02): emulate data aborts with ISV=0.
+ * HVF supplies no instruction syndrome for SIMD&FP, pair (LDP/STP) and
+ * other accesses it cannot decode. Linux amdgpu uses such forms on MMIO
+ * (memcpy_toio / structure copies compiled to NEON or pair stores), which
+ * used to hit assert(isv) below and kill the passthrough VM. Fetch the
+ * faulting instruction from guest memory, decode the common A64 load/store
+ * encodings and emulate the access through the address space.
+ * Returns true when handled (caller advances PC by 4).
+ */
+static bool hvf_emulate_mmio_no_isv(CPUState *cpu, uint64_t ipa)
+{
+    CPUARMState *env = cpu_env(cpu);
+    AddressSpace *as = cpu_get_address_space(cpu, ARMASIdx_NS);
+    uint32_t insn = 0;
+    uint32_t rt, rn, rt2, size, opc, V;
+    uint64_t base;
+    int64_t offset = 0;
+    int len = 0;
+    int nreg = 1;
+    int sext = 0;
+    bool iswrite = false, simd = false, prfm = false;
+    bool wb = false, post = false, wtarget = false;
+    uint8_t buf[16];
+    int i;
+
+    cpu_synchronize_state(cpu);
+
+    if (cpu_memory_rw_debug(cpu, env->pc, (uint8_t *)&insn, 4, 0)) {
+        error_report("hvf: ISV=0 abort, cannot fetch insn at pc=0x%llx",
+                     (unsigned long long)env->pc);
+        return false;
+    }
+
+    rt = insn & 31;
+    rn = (insn >> 5) & 31;
+    rt2 = (insn >> 10) & 31;
+    base = env->xregs[rn]; /* xregs[31] holds SP after sync */
+
+    if ((insn & 0x3A000000) == 0x38000000) {
+        /* Load/store register: unsigned/unscaled/pre/post/register offset */
+        size = insn >> 30;
+        V = (insn >> 26) & 1;
+        opc = (insn >> 22) & 3;
+        simd = V;
+
+        if (!V) {
+            if (size == 3 && opc == 2) {
+                prfm = true; /* PRFM (immediate or register) */
+            } else if (size == 3 && opc == 3) {
+                goto unsupported;
+            }
+            len = 1 << size;
+            iswrite = (opc & 1) == 0;
+            if (opc == 2 && size < 3) {
+                sext = 8 << size; /* LDRSB/LDRSH/LDRSW -> X */
+            } else if (opc == 3 && size < 2) {
+                sext = 8 << size; /* LDRSB/LDRSH -> W */
+                wtarget = true;
+            }
+        } else {
+            if (size == 3 && opc >= 2) {
+                goto unsupported;
+            }
+            len = (size == 0 && opc >= 2) ? 16 : (1 << size);
+            iswrite = (opc & 1) == 0;
+        }
+
+        if (insn & (1u << 24)) {
+            /* unsigned offset */
+            offset = (int64_t)((insn >> 10) & 0xfff) * len;
+        } else {
+            uint32_t mode = (insn >> 10) & 3;
+            if (mode == 0 && (insn & (1u << 21))) {
+                /* atomic memory op (SWP/LDADD/CAS/...): different layout */
+                goto unsupported;
+            }
+            if (mode == 2 && (insn & (1u << 21))) {
+                /* register offset; exclude the LDAR/STLR ordered group */
+                uint32_t rm, option, S;
+                uint64_t rmval;
+                if (((insn >> 10) & 0x3f) == 0x3f) {
+                    goto unsupported;
+                }
+                rm = (insn >> 16) & 31;
+                option = (insn >> 13) & 7;
+                S = (insn >> 12) & 1;
+                rmval = env->xregs[rm];
+                if (option == 2) {          /* UXTW */
+                    rmval = (uint32_t)rmval;
+                } else if (option == 6) {   /* SXTW */
+                    rmval = (int64_t)(int32_t)rmval;
+                } else if (option != 3 && option != 7) {
+                    goto unsupported;
+                }
+                offset = (int64_t)(rmval << (S ? ctz32(len) : 0));
+            } else {
+                /* unscaled / unprivileged / pre / post index */
+                int64_t imm9 = (insn >> 12) & 0x1ff;
+                if (imm9 & 0x100) {
+                    imm9 -= 0x200;
+                }
+                offset = imm9;
+                if (mode == 1) {
+                    post = true;
+                    wb = true;
+                } else if (mode == 3) {
+                    wb = true;
+                }
+            }
+        }
+    } else if (((insn >> 27) & 7) == 5 && ((insn >> 25) & 1) == 0 &&
+               (((insn >> 23) & 7) >= 1) && (((insn >> 23) & 7) <= 3)) {
+        /* LDP/STP/LDPSW (signed offset, pre/post index) */
+        uint32_t mode = (insn >> 23) & 7;
+        int64_t imm7;
+        opc = insn >> 30;
+        V = (insn >> 26) & 1;
+        simd = V;
+        nreg = 2;
+        iswrite = !((insn >> 22) & 1);
+        if (!V) {
+            if (opc == 0) {
+                len = 4;
+            } else if (opc == 1) {
+                len = 4;
+                sext = 32; /* LDPSW */
+                if (iswrite) {
+                    goto unsupported;
+                }
+            } else if (opc == 2) {
+                len = 8;
+            } else {
+                goto unsupported;
+            }
+        } else {
+            if (opc == 3) {
+                goto unsupported;
+            }
+            len = 4 << opc; /* S=4, D=8, Q=16 */
+        }
+        imm7 = (insn >> 15) & 0x7f;
+        if (imm7 & 0x40) {
+            imm7 -= 0x80;
+        }
+        offset = imm7 * len;
+        if (mode == 1) {
+            post = true;
+            wb = true;
+        } else if (mode == 3) {
+            wb = true;
+        }
+    } else {
+        goto unsupported;
+    }
+
+    if (prfm) {
+        /* prefetch is a no-op for emulated MMIO */
+        cpu->vcpu_dirty = true;
+        return true;
+    }
+
+    for (i = 0; i < nreg; i++) {
+        uint32_t r = (i == 0) ? rt : rt2;
+        uint64_t a = base + (post ? 0 : offset) + (uint64_t)i * len;
+
+        if (iswrite) {
+            if (simd) {
+                memcpy(buf, &env->vfp.zregs[r], len);
+            } else {
+                uint64_t v = (r == 31) ? 0 : env->xregs[r];
+                memcpy(buf, &v, len);
+            }
+            address_space_write(as, a, MEMTXATTRS_UNSPECIFIED, buf, len);
+        } else {
+            memset(buf, 0, sizeof(buf));
+            address_space_read(as, a, MEMTXATTRS_UNSPECIFIED, buf, len);
+            if (simd) {
+                /* scalar SIMD loads zero the upper bits of the register */
+                memcpy(&env->vfp.zregs[r], buf, 16);
+            } else if (r != 31) { /* Rt=31 is the zero register */
+                uint64_t v = 0;
+                memcpy(&v, buf, len);
+                if (sext) {
+                    v = sextract64(v, 0, sext);
+                    if (wtarget) {
+                        v = (uint32_t)v;
+                    }
+                }
+                env->xregs[r] = v;
+            }
+        }
+    }
+
+    if (wb) {
+        env->xregs[rn] = base + offset;
+    }
+    cpu->vcpu_dirty = true;
+    return true;
+
+unsupported:
+    error_report("hvf: ISV=0 data abort, unsupported insn=0x%08x "
+                 "pc=0x%llx ipa=0x%llx", insn,
+                 (unsigned long long)env->pc, (unsigned long long)ipa);
+    return false;
+}
+
 static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
 {
     CPUARMState *env = cpu_env(cpu);
@@ -2453,10 +2660,19 @@ static int hvf_handle_exception(CPUState *cpu, hv_vcpu_exit_exception_t *excp)
         assert(!s1ptw);
 
         /*
-         * TODO: ISV will be 0 for SIMD or SVE accesses.
-         * Inject the exception into the guest.
+         * ISV is 0 for SIMD&FP, pair and other accesses HVF cannot decode.
+         * Decode the faulting instruction and emulate it (local addition,
+         * makemake 2026-12-02 — needed for amdgpu MMIO on the V620).
          */
-        assert(isv);
+        if (!isv) {
+            if (!hvf_emulate_mmio_no_isv(cpu, ipa)) {
+                error_report("hvf: fatal ISV=0 data abort at ipa=0x%llx",
+                             (unsigned long long)ipa);
+                abort();
+            }
+            advance_pc = true;
+            break;
+        }
 
         /*
          * Emulate MMIO.

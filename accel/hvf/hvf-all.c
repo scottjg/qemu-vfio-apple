@@ -123,6 +123,21 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
     if (!add) {
         trace_hvf_vm_unmap(gpa, size);
         ret = hv_vm_unmap(gpa, size);
+        if (ret == HV_BAD_ARGUMENT) {
+            /*
+             * Local workaround (makemake, 2026-12-02): HV_BAD_ARGUMENT here
+             * means the GPA range was never mapped — e.g. a read-only
+             * ROM/MMIO BAR section (V620 option-ROM probe by UEFI) that HVF
+             * never backed with RAM. There is nothing to unmap; aborting
+             * kills the passthrough boot. Ignore and continue.
+             */
+            fprintf(stderr,
+                    "hvf: ignoring unmap of never-mapped range: mr=%s "
+                    "gpa=0x%llx size=0x%llx\n",
+                    area->name ? area->name : "?",
+                    (unsigned long long)gpa, (unsigned long long)size);
+            return;
+        }
         assert_hvf_ok(ret);
         return;
     }
