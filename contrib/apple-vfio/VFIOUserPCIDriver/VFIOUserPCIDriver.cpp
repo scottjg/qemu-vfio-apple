@@ -1740,10 +1740,26 @@ VFIOUserPCIDriverUserClient::ExternalMethod(uint64_t selector,
         return kIOReturnNotAttached;
     }
 
-    VFIOUserPCIDeviceIdentity identity;
-    kern_return_t ret = vfio_user_read_identity(driverService, &identity);
-    if (ret != kIOReturnSuccess) {
-        return ret;
+    VFIOUserPCIDeviceIdentity identity = {};
+    kern_return_t ret = kIOReturnSuccess;
+
+    /*
+     * Only fetch PCI identity for selectors that consume it.  Unconditionally
+     * calling vfio_user_read_identity() here adds a GetBusDeviceFunction() and
+     * three PCI configuration reads to every hot-path RPC (MMIO, DMA, IRQ).
+     */
+    switch (selector) {
+    case kVFIOUserPCIDriverUserClientMethodGetIdentity:
+    case kVFIOUserPCIDriverUserClientMethodClaim:
+    case kVFIOUserPCIDriverUserClientMethodTerminate:
+    case kVFIOUserPCIDriverUserClientMethodAllocateDMABuffer:
+        ret = vfio_user_read_identity(driverService, &identity);
+        if (ret != kIOReturnSuccess) {
+            return ret;
+        }
+        break;
+    default:
+        break;
     }
 
     switch (selector) {
