@@ -16,6 +16,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/dma-direct.h>
 #include <linux/dma-map-ops.h>
 #include <linux/err.h>
 #include <linux/dma-mapping.h>
@@ -342,27 +343,131 @@ static __noreturn void apple_dma_panic_state(struct device *dev,
 	panic("apple_dma: fatal: %s on %s\n", reason, dev_name(dev));
 }
 
-#define APPLE_DMA_CALL_ORIG_RET(ad, dev, expr)				\
-({									\
-	struct device *__dev = (dev);					\
-	const struct dma_map_ops *saved__ = get_dma_ops(__dev);		\
-	typeof(expr) ret__;						\
-									\
-	set_dma_ops(__dev, (ad) ? (ad)->orig_dma_ops : NULL);		\
-	ret__ = (expr);							\
-	set_dma_ops(__dev, saved__);					\
-	ret__;								\
-})
+/*
+ * Lock-free direct-DMA helpers for when the managed device originally used
+ * default direct DMA (ad->orig_dma_ops == NULL).
+ *
+ * IMPORTANT: Never temporarily mutate dev->dma_ops (e.g. set_dma_ops(dev, NULL)
+ * around a dma_* call) at runtime. dev->dma_ops is shared across all CPUs with
+ * no synchronization, so clearing it on one CPU lets concurrent threads bypass
+ * apple_dma_ops during map and later panic on unmap ("missing mapping").
+ */
+static inline bool apple_dma_direct_in_range(dma_addr_t dma, size_t size,
+					     u64 mask)
+{
+	if (!size || !mask || dma == DMA_MAPPING_ERROR)
+		return false;
+	return dma <= mask && size - 1 <= mask - dma;
+}
 
-#define APPLE_DMA_CALL_ORIG_VOID(ad, dev, expr)				\
-do {									\
-	struct device *__dev = (dev);					\
-	const struct dma_map_ops *saved__ = get_dma_ops(__dev);		\
-									\
-	set_dma_ops(__dev, (ad) ? (ad)->orig_dma_ops : NULL);		\
-	expr;								\
-	set_dma_ops(__dev, saved__);					\
-} while (0)
+static dma_addr_t apple_dma_direct_map_phys(struct device *dev,
+					    phys_addr_t phys, size_t size)
+{
+	dma_addr_t dma = phys_to_dma(dev, phys);
+	u64 mask = dev->dma_mask ? *dev->dma_mask : DMA_BIT_MASK(32);
+
+	if (!apple_dma_direct_in_range(dma, size, mask))
+		return DMA_MAPPING_ERROR;
+	return dma;
+}
+
+static int apple_dma_direct_map_sg(struct device *dev, struct scatterlist *sg,
+				   int nents)
+{
+	struct scatterlist *s;
+	int i;
+
+	for_each_sg(sg, s, nents, i) {
+		dma_addr_t dma = apple_dma_direct_map_phys(dev, sg_phys(s),
+							   s->length);
+		if (dma == DMA_MAPPING_ERROR)
+			return -EIO;
+		sg_dma_address(s) = dma;
+		sg_dma_len(s) = s->length;
+	}
+	return nents;
+}
+
+static void *apple_dma_direct_alloc(struct device *dev, size_t size,
+				    dma_addr_t *dma_handle, gfp_t gfp)
+{
+	size_t alloc_size = PAGE_ALIGN(size);
+	u64 mask = dev->coherent_dma_mask;
+	gfp_t flags = (gfp & ~(__GFP_DMA | __GFP_DMA32 | __GFP_HIGHMEM)) |
+		      __GFP_ZERO;
+	void *cpu_addr;
+	dma_addr_t dma;
+
+	if (!alloc_size || !mask)
+		return NULL;
+	if (mask <= DMA_BIT_MASK(32))
+		flags |= GFP_DMA32;
+
+	cpu_addr = alloc_pages_exact(alloc_size, flags);
+	if (!cpu_addr)
+		return NULL;
+
+	dma = phys_to_dma(dev, virt_to_phys(cpu_addr));
+	if (!apple_dma_direct_in_range(dma, alloc_size, mask)) {
+		free_pages_exact(cpu_addr, alloc_size);
+		return NULL;
+	}
+
+	*dma_handle = dma;
+	return cpu_addr;
+}
+
+static void apple_dma_direct_free(struct device *dev, size_t size,
+				  void *cpu_addr)
+{
+	size_t alloc_size = PAGE_ALIGN(size);
+
+	(void)dev;
+	if (cpu_addr && alloc_size)
+		free_pages_exact(cpu_addr, alloc_size);
+}
+
+static struct page *apple_dma_direct_alloc_pages(struct device *dev,
+						 size_t size,
+						 dma_addr_t *dma_handle,
+						 gfp_t gfp)
+{
+	size_t alloc_size = PAGE_ALIGN(size);
+	unsigned int order;
+	gfp_t flags = gfp & ~(__GFP_DMA | __GFP_DMA32 | __GFP_HIGHMEM);
+	struct page *page;
+	dma_addr_t dma;
+	u64 mask = dev->dma_mask ? *dev->dma_mask : DMA_BIT_MASK(32);
+
+	if (!alloc_size || !mask)
+		return NULL;
+	if (mask <= DMA_BIT_MASK(32))
+		flags |= GFP_DMA32;
+
+	order = get_order(alloc_size);
+	page = alloc_pages_node(dev_to_node(dev), flags, order);
+	if (!page)
+		return NULL;
+
+	dma = phys_to_dma(dev, page_to_phys(page));
+	if (!apple_dma_direct_in_range(dma, alloc_size, mask)) {
+		__free_pages(page, order);
+		return NULL;
+	}
+
+	*dma_handle = dma;
+	return page;
+}
+
+static void apple_dma_direct_free_pages(struct device *dev, size_t size,
+					struct page *page)
+{
+	size_t alloc_size = PAGE_ALIGN(size);
+
+	(void)dev;
+	if (page && alloc_size)
+		__free_pages(page, get_order(alloc_size));
+}
 
 /* ------------------------------------------------------------------ */
 /* Batch submission via shared command page + doorbell                  */
@@ -863,9 +968,7 @@ static dma_addr_t apple_dma_map_phys(struct device *dev, phys_addr_t phys,
 			 count, &phys, size);
 
 	if (!ad || !ad->orig_dma_ops)
-		orig = APPLE_DMA_CALL_ORIG_RET(ad, dev,
-					       dma_map_phys(dev, phys, size,
-							    dir, attrs));
+		orig = apple_dma_direct_map_phys(dev, phys, size);
 	else if (ad->orig_dma_ops->map_phys)
 		orig = ad->orig_dma_ops->map_phys(dev, phys, size, dir, attrs);
 	else
@@ -876,12 +979,7 @@ static dma_addr_t apple_dma_map_phys(struct device *dev, phys_addr_t phys,
 
 	ret = apple_dma_map_one(ad, dev, phys, size, orig, &mapped);
 	if (ret) {
-		if (!ad || !ad->orig_dma_ops)
-			APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-						 dma_unmap_phys(dev, orig,
-								size, dir,
-								attrs));
-		else if (ad->orig_dma_ops->unmap_phys)
+		if (ad && ad->orig_dma_ops && ad->orig_dma_ops->unmap_phys)
 			ad->orig_dma_ops->unmap_phys(dev, orig, size, dir,
 						     attrs);
 		return DMA_MAPPING_ERROR;
@@ -901,11 +999,7 @@ static void apple_dma_unmap_phys(struct device *dev, dma_addr_t addr,
 	orig = apple_dma_unmap_one(ad, dev, addr, size,
 				   APPLE_DMA_TRACE_OP_UNMAP);
 
-	if (!ad || !ad->orig_dma_ops)
-		APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-					 dma_unmap_phys(dev, orig, size, dir,
-							attrs));
-	else if (ad->orig_dma_ops->unmap_phys)
+	if (ad && ad->orig_dma_ops && ad->orig_dma_ops->unmap_phys)
 		ad->orig_dma_ops->unmap_phys(dev, orig, size, dir, attrs);
 }
 #else /* !APPLE_DMA_HAS_MAP_PHYS */
@@ -926,10 +1020,7 @@ static dma_addr_t apple_dma_map_page(struct device *dev, struct page *page,
 			 count, &phys, size);
 
 	if (!ad || !ad->orig_dma_ops)
-		orig = APPLE_DMA_CALL_ORIG_RET(ad, dev,
-					       dma_map_page_attrs(dev, page,
-								 offset, size,
-								 dir, attrs));
+		orig = apple_dma_direct_map_phys(dev, phys, size);
 	else if (ad->orig_dma_ops->map_page)
 		orig = ad->orig_dma_ops->map_page(dev, page, offset, size,
 						   dir, attrs);
@@ -941,14 +1032,7 @@ static dma_addr_t apple_dma_map_page(struct device *dev, struct page *page,
 
 	ret = apple_dma_map_one(ad, dev, phys, size, orig, &mapped);
 	if (ret) {
-		if (!ad || !ad->orig_dma_ops)
-			APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-						 dma_unmap_page_attrs(dev,
-								      orig,
-								      size,
-								      dir,
-								      attrs));
-		else if (ad->orig_dma_ops->unmap_page)
+		if (ad && ad->orig_dma_ops && ad->orig_dma_ops->unmap_page)
 			ad->orig_dma_ops->unmap_page(dev, orig, size, dir,
 						     attrs);
 		return DMA_MAPPING_ERROR;
@@ -968,11 +1052,7 @@ static void apple_dma_unmap_page(struct device *dev, dma_addr_t addr,
 	orig = apple_dma_unmap_one(ad, dev, addr, size,
 				   APPLE_DMA_TRACE_OP_UNMAP);
 
-	if (!ad || !ad->orig_dma_ops)
-		APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-					 dma_unmap_page_attrs(dev, orig, size,
-							      dir, attrs));
-	else if (ad->orig_dma_ops->unmap_page)
+	if (ad && ad->orig_dma_ops && ad->orig_dma_ops->unmap_page)
 		ad->orig_dma_ops->unmap_page(dev, orig, size, dir, attrs);
 }
 #endif /* APPLE_DMA_HAS_MAP_PHYS */
@@ -997,10 +1077,7 @@ static int apple_dma_map_sg(struct device *dev, struct scatterlist *sg,
 			 count, nents);
 
 	if (!ad || !ad->orig_dma_ops)
-		mapped = APPLE_DMA_CALL_ORIG_RET(ad, dev,
-						 dma_map_sg_attrs(dev, sg,
-								  nents, dir,
-								  attrs));
+		mapped = apple_dma_direct_map_sg(dev, sg, nents);
 	else if (ad->orig_dma_ops->map_sg)
 		mapped = ad->orig_dma_ops->map_sg(dev, sg, nents, dir, attrs);
 	else
@@ -1060,13 +1137,7 @@ static int apple_dma_map_sg(struct device *dev, struct scatterlist *sg,
 			}
 		}
 
-		if (!ad || !ad->orig_dma_ops)
-			APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-						 dma_unmap_sg_attrs(dev, sg,
-								    mapped,
-								    dir,
-								    attrs));
-		else if (ad->orig_dma_ops->unmap_sg)
+		if (ad && ad->orig_dma_ops && ad->orig_dma_ops->unmap_sg)
 			ad->orig_dma_ops->unmap_sg(dev, sg, mapped, dir, attrs);
 		kfree(dma_addrs);
 		return 0;
@@ -1121,11 +1192,7 @@ static void apple_dma_unmap_sg(struct device *dev, struct scatterlist *sg,
 		mutex_unlock(&ad->batch_lock);
 	}
 
-	if (!ad || !ad->orig_dma_ops)
-		APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-					 dma_unmap_sg_attrs(dev, sg, nents,
-							    dir, attrs));
-	else if (ad->orig_dma_ops->unmap_sg)
+	if (ad && ad->orig_dma_ops && ad->orig_dma_ops->unmap_sg)
 		ad->orig_dma_ops->unmap_sg(dev, sg, nents, dir, attrs);
 
 	if (entries) {
@@ -1169,17 +1236,23 @@ static void *apple_dma_alloc(struct device *dev, size_t size,
 		dev_info(dev, "apple_dma: alloc #%u size=%zu\n",
 			 count, size);
 
-	cpu_addr = APPLE_DMA_CALL_ORIG_RET(ad, dev,
-					   dma_alloc_attrs(dev, size, &orig_dma,
-							   gfp, attrs));
+	if (!ad || !ad->orig_dma_ops)
+		cpu_addr = apple_dma_direct_alloc(dev, size, &orig_dma, gfp);
+	else if (ad->orig_dma_ops->alloc)
+		cpu_addr = ad->orig_dma_ops->alloc(dev, size, &orig_dma, gfp,
+						   attrs);
+	else
+		return NULL;
 	if (!cpu_addr)
 		return NULL;
 
 	phys = virt_to_phys(cpu_addr);
 	if (apple_dma_remap_alloc(ad, dev, phys, size, orig_dma, dma_handle)) {
-		APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-					 dma_free_attrs(dev, size, cpu_addr,
-							orig_dma, attrs));
+		if (!ad || !ad->orig_dma_ops)
+			apple_dma_direct_free(dev, size, cpu_addr);
+		else if (ad->orig_dma_ops->free)
+			ad->orig_dma_ops->free(dev, size, cpu_addr, orig_dma,
+					       attrs);
 		return NULL;
 	}
 
@@ -1195,9 +1268,10 @@ static void apple_dma_free(struct device *dev, size_t size, void *cpu_addr,
 	apple_dma_trace_stat_inc(APPLE_DMA_STAT_FREE);
 	orig_dma = apple_dma_unmap_one(ad, dev, dma_addr, size,
 				       APPLE_DMA_TRACE_OP_FREE);
-	APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-				 dma_free_attrs(dev, size, cpu_addr, orig_dma,
-						attrs));
+	if (!ad || !ad->orig_dma_ops)
+		apple_dma_direct_free(dev, size, cpu_addr);
+	else if (ad->orig_dma_ops->free)
+		ad->orig_dma_ops->free(dev, size, cpu_addr, orig_dma, attrs);
 }
 
 static struct page *apple_dma_alloc_pages(struct device *dev, size_t size,
@@ -1216,17 +1290,23 @@ static struct page *apple_dma_alloc_pages(struct device *dev, size_t size,
 		dev_info(dev, "apple_dma: alloc_pages #%u size=%zu\n",
 			 count, size);
 
-	page = APPLE_DMA_CALL_ORIG_RET(ad, dev,
-				       dma_alloc_pages(dev, size, &orig_dma, dir,
-						       gfp));
+	if (!ad || !ad->orig_dma_ops)
+		page = apple_dma_direct_alloc_pages(dev, size, &orig_dma, gfp);
+	else if (ad->orig_dma_ops->APPLE_DMA_ALLOC_PAGES_FIELD)
+		page = ad->orig_dma_ops->APPLE_DMA_ALLOC_PAGES_FIELD(
+			dev, size, &orig_dma, dir, gfp);
+	else
+		return NULL;
 	if (!page)
 		return NULL;
 
 	phys = page_to_phys(page);
 	if (apple_dma_remap_alloc(ad, dev, phys, size, orig_dma, dma_handle)) {
-		APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-					 dma_free_pages(dev, size, page,
-							orig_dma, dir));
+		if (!ad || !ad->orig_dma_ops)
+			apple_dma_direct_free_pages(dev, size, page);
+		else if (ad->orig_dma_ops->free_pages)
+			ad->orig_dma_ops->free_pages(dev, size, page, orig_dma,
+						     dir);
 		return NULL;
 	}
 
@@ -1243,9 +1323,10 @@ static void apple_dma_free_pages(struct device *dev, size_t size,
 	apple_dma_trace_stat_inc(APPLE_DMA_STAT_FREE);
 	orig_dma = apple_dma_unmap_one(ad, dev, dma_addr, size,
 				       APPLE_DMA_TRACE_OP_FREE);
-	APPLE_DMA_CALL_ORIG_VOID(ad, dev,
-				 dma_free_pages(dev, size, page, orig_dma,
-						dir));
+	if (!ad || !ad->orig_dma_ops)
+		apple_dma_direct_free_pages(dev, size, page);
+	else if (ad->orig_dma_ops->free_pages)
+		ad->orig_dma_ops->free_pages(dev, size, page, orig_dma, dir);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1391,10 +1472,16 @@ static int apple_dma_bind_managed_pci(struct apple_dma_dev *ad)
 
 	ad->managed_pdev = mpdev;
 	ad->orig_dma_ops = get_dma_ops(&mpdev->dev);
+	if (!ad->orig_dma_ops && !dev_is_dma_coherent(&mpdev->dev))
+		dev_warn(&ad->pdev->dev,
+			 "managed endpoint %s uses non-coherent direct DMA\n",
+			 pci_name(mpdev));
 	set_dma_ops(&mpdev->dev, &apple_dma_ops);
 
-	dev_info(&ad->pdev->dev, "bound to managed endpoint %s\n",
-		 pci_name(mpdev));
+	dev_info(&ad->pdev->dev,
+		 "bound to managed endpoint %s (orig_dma_ops=%s coherent=%d)\n",
+		 pci_name(mpdev), ad->orig_dma_ops ? "custom" : "direct",
+		 dev_is_dma_coherent(&mpdev->dev));
 	return 0;
 }
 
